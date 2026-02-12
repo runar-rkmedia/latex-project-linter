@@ -71,7 +71,6 @@ func main() {
 		log.Fatal(err)
 	}
 	debugf("files \n - %s%v%s\n", ColorCyan, strings.Join(relativeTo(entryDir, allTexFiles...), "\n - "), ColorReset)
-	errsFound := false
 	// Group violations by message
 	violationsByMessage := make(map[string][]struct {
 		Violation CitationViolation
@@ -84,21 +83,34 @@ func main() {
 			fmt.Printf("Error reading TeX file: %v\n", err)
 			os.Exit(1)
 		}
+		base, err := filepath.Rel(entryDir, texFile)
+		if err != nil {
+			log.Println("Failed to resolve path", err)
+			base = texFile
+		}
+		lines := strings.Split(string(content), "\n")
+		for lineNum := range lines {
+			if v := checkItemsForPeriodEnding(lines, base, lineNum); v != nil {
+				violationsByMessage[v.Message] = append(violationsByMessage[v.Message], struct {
+					Violation CitationViolation
+					FilePath  string
+				}{*v, base})
+			}
+			if v := checkCaptionForPeriodEnding(lines, base, lineNum); v != nil {
+				violationsByMessage[v.Message] = append(violationsByMessage[v.Message], struct {
+					Violation CitationViolation
+					FilePath  string
+				}{*v, base})
+			}
+		}
 
-		violations := linter.checkCitations(string(content))
-		debugf("found %d violations in %s", len(violations), texFile)
+		violations := linter.checkCitations(lines)
 		if len(violations) == 0 {
 			continue
 		}
-		errsFound = true
+		debugf("found %d violations in %s", len(violations), texFile)
 
 		for _, v := range violations {
-			base, err := filepath.Rel(entryDir, texFile)
-			if err != nil {
-				log.Println("Failed to resolve path", err)
-				base = texFile
-			}
-
 			violationsByMessage[v.Message] = append(violationsByMessage[v.Message], struct {
 				Violation CitationViolation
 				FilePath  string
@@ -109,6 +121,7 @@ func main() {
 
 	// Print grouped violations
 	for message, items := range violationsByMessage {
+
 		fmt.Printf("\n%s%s%s (%d violations):\n", ColorBold+ColorRed, message, ColorReset, len(items))
 
 		for _, item := range items {
@@ -120,13 +133,134 @@ func main() {
 				ColorYellow, v.Line, ColorReset, // line number in yellow
 				ColorYellow, v.Column, ColorReset, // column number in yellow
 				ColorPurple, v.Citation, ColorReset, // citation in purple
-				ColorGray, v.Title(), ColorReset) // title in gray
+				ColorGray, v.URL(), ColorReset) // title in gray
 		}
 	}
 
-	if errsFound {
+	if len(violationsByMessage) > 0 {
 		os.Exit(1)
 	}
+}
+
+func hasRuleIgnore(ruleName string, lines []string, lineNum int) bool {
+	line := lines[lineNum]
+	if strings.Contains(line, fmt.Sprintf("%% ignore-%s", ruleName)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%% ignore-%s", ruleName)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%% ignore:%s", ruleName)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%% ignore: %s", ruleName)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%%ignore:%s", ruleName)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%%ignore: %s", ruleName)) {
+		return true
+	}
+	ruleNameUnderScope := strings.ReplaceAll(ruleName, "-", "_")
+	if strings.Contains(line, fmt.Sprintf("%% ignore_%s", ruleNameUnderScope)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%%ignore_%s", ruleNameUnderScope)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%%ignore:%s", ruleNameUnderScope)) {
+		return true
+	}
+	if strings.Contains(line, fmt.Sprintf("%% ignore:%s", ruleNameUnderScope)) {
+		return true
+	}
+	return false
+}
+
+func shouldIgnore(ruleName string, lines []string, lineNum int) bool {
+	line := lines[lineNum]
+	if isCommentedOut(line) {
+		return true
+	}
+	return hasRuleIgnore(ruleName, lines, lineNum)
+}
+
+var (
+	reItemsWithWordsAndNoPeriod = regexp.MustCompile(`\\item\s+(\S+(?:\s+\S+){3,})`)
+	reCaptionNoPeriod           = regexp.MustCompile(`\\caption\{[^{}]*[^.\s]\s*\}`)
+)
+
+func hasComment(s string) bool {
+	// TODO: should probably use a regex or indexing here.
+	if strings.Contains(s, "%") {
+		if strings.Contains(s, "\\%") {
+			return false
+		}
+
+		return true
+	}
+	return false
+}
+
+func isCommentedOut(line string) bool {
+	if strings.HasPrefix(strings.TrimSpace(line), "%") {
+		return true
+	}
+	return false
+}
+
+func checkItemsForPeriodEnding(lines []string, fileName string, lineNum int) *CitationViolation {
+	return checkRegex(lines, fileName, lineNum, "item-period", *reItemsWithWordsAndNoPeriod, func(sentence, prefix, line string, match []int) string {
+		if !strings.HasSuffix(sentence, ".") && !strings.HasSuffix(sentence, ":") {
+			return "Items must end with a period"
+		}
+		return ""
+	})
+}
+
+func _checktrue(message string) matchFunc {
+	return func(sentence, prefix, line string, match []int) string {
+		return message
+	}
+}
+
+type matchFunc func(sentence string, prefix string, line string, match []int) string
+
+func checkCaptionForPeriodEnding(lines []string, fileName string, lineNum int) *CitationViolation {
+	return checkRegex(lines, fileName, lineNum, "caption-period", *reCaptionNoPeriod, _checktrue("Caption must end with a period"))
+}
+
+func checkRegex(lines []string, fileName string, lineNum int, ruleName string, re regexp.Regexp,
+	matchFunc func(sentence string, prefix string, line string, match []int) string,
+) *CitationViolation {
+	if shouldIgnore("no-"+ruleName, lines, lineNum) {
+		return nil
+	}
+	line := lines[lineNum]
+
+	matches := re.FindAllStringSubmatchIndex(line, -1)
+
+	for _, match := range matches {
+		sentence := line[match[0]:match[1]]
+		prefix := line[0:match[0]]
+		if hasComment(prefix) {
+			return nil
+		}
+		message := matchFunc(sentence, prefix, line, match)
+		if message == "" {
+			continue
+		}
+		return &CitationViolation{
+			BibEntry: BibEntry{},
+			Line:     lineNum + 1,
+			Column:   0,
+			Type:     ruleName,
+			Citation: line,
+			Message:  message,
+		}
+	}
+	return nil
 }
 
 // ANSI color codes
@@ -213,6 +347,10 @@ func (b BibEntry) Title() string {
 	return b.Value("title")
 }
 
+func (b BibEntry) URL() string {
+	return b.Value("file")
+}
+
 func (b BibEntry) Date() string {
 	return b.Value("date")
 }
@@ -268,17 +406,19 @@ type CitationViolation struct {
 	Line     int
 	Column   int
 	Citation string
+	Type     string
 	Message  string
 }
 
-func (cl *CitationLinter) checkCitations(content string) []CitationViolation {
+func (cl *CitationLinter) checkCitations(lines []string) []CitationViolation {
 	var violations []CitationViolation
-	lines := strings.Split(content, "\n")
 
 	// Match all citations
-	citeRegex := regexp.MustCompile(`\\(?:auto)?(?:text)?cite(?:\*)?(?:\[[^\]]*\])?\{[^}]+\}`)
+	citeRegex := regexp.MustCompile(`\\(?:paren)?(?:auto)?(?:text)?cite(?:\*)?(?:\[[^\]]*\])?\{[^}]+\}`)
 	// Match page numbers within citations - this should be more specific
-	pageNumberRegex := regexp.MustCompile(`\[(?:[pp]?\.\s*)?\d+(?:-\d+)?(?:\s*[,;]\s*(?:[pp]?\.\s*)?\d+(?:-\d+)?)*\]`)
+	// pageNumberRegex := regexp.MustCompile(`\[(?:[pp]?\.\s*)?\d+(?:-\d+)?(?:\s*[,;]\s*(?:[pp]?\.\s*)?\d+(?:-\d+)?)*\]`)
+	// pageNumberRegex := regexp.MustCompile(`\[(?:[pp]?\.\s*~?\s*)?\d+(?:-\d+)?(?:\s*[,;]\s*(?:[pp]?\.\s*~?\s*)?\d+(?:-\d+)?)*\]`)
+	pageNumberRegex := regexp.MustCompile(`\[(?:(?:pp?)\.\s*~?\s*)?\d+(?:(?:--?|-)\d+)?(?:\s*[,;]\s*(?:(?:pp?)\.\s*~?\s*)?\d+(?:(?:--?|-)\d+)?)*\]`)
 
 	allCitationKeys := slices.Collect(maps.Keys(cl.bibEntries))
 
@@ -287,6 +427,7 @@ func (cl *CitationLinter) checkCitations(content string) []CitationViolation {
 		if commentIdx := strings.Index(line, "%"); commentIdx != -1 {
 			line = line[:commentIdx]
 		}
+		ignorePagePageCite := shouldIgnore("no-page-cite", lines, lineNum)
 
 		citations := citeRegex.FindAllString(line, -1)
 
@@ -294,8 +435,9 @@ func (cl *CitationLinter) checkCitations(content string) []CitationViolation {
 			keys := cl.extractCitationKeys(citation)
 			col := strings.Index(line, citation)
 
-			// Check if this specific citation contains page numbers
+			// Check if this specific citation contains page numbers or empty brackets
 			hasPageNumber := pageNumberRegex.MatchString(citation)
+			hasEmptyBrackets := strings.Contains(citation, "[]")
 
 			entries := make([]BibEntry, len(keys))
 			for i, k := range keys {
@@ -314,11 +456,11 @@ func (cl *CitationLinter) checkCitations(content string) []CitationViolation {
 				if !cl.AllowNoTitle && entry.Value("date") == "" {
 					violations = append(violations, entry.Violation("Date is required", citation, lineNum, col))
 				}
-				if !cl.AllowNoPageNumbering && !hasPageNumber {
+				if !cl.AllowNoPageNumbering && !hasPageNumber && !hasEmptyBrackets && !ignorePagePageCite {
 					requiresPageNumber := cl.shouldRequirePageNumber(entry)
 
 					if requiresPageNumber {
-						violations = append(violations, entry.Violation("Missing page number", line, lineNum, col))
+						violations = append(violations, entry.Violation("Missing page number (ignore with \\cite[] or % ignore:no-page-cite)", line, lineNum, col))
 						break // Only report once per citation
 					}
 				}
@@ -340,7 +482,13 @@ func ResolveTexIncludes(mainFile string) ([]string, error) {
 	var allFiles []string
 	visited := make(map[string]bool)
 
-	err := resolveTexIncludesRecursive(mainFile, &allFiles, visited)
+	absMain, err := filepath.Abs(mainFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get absolute path for %s: %w", mainFile, err)
+	}
+	rootDir := filepath.Dir(absMain)
+
+	err = resolveTexIncludesRecursive(mainFile, rootDir, &allFiles, visited)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +496,7 @@ func ResolveTexIncludes(mainFile string) ([]string, error) {
 	return allFiles, nil
 }
 
-func resolveTexIncludesRecursive(filename string, allFiles *[]string, visited map[string]bool) error {
+func resolveTexIncludesRecursive(filename string, rootDir string, allFiles *[]string, visited map[string]bool) error {
 	// Convert to absolute path to avoid duplicates
 	absPath, err := filepath.Abs(filename)
 	if err != nil {
@@ -372,9 +520,10 @@ func resolveTexIncludesRecursive(filename string, allFiles *[]string, visited ma
 
 	// Find all include/input statements
 	includes := extractTexIncludes(string(content))
-	baseDir := filepath.Dir(absPath)
 
-	// Recursively process each included file
+	// Resolve includes relative to rootDir (where main.tex lives),
+	// matching LaTeX's behavior of resolving \input paths relative
+	// to the working directory, not the containing file.
 	for _, include := range includes {
 		if strings.Contains(include, "-words.noroff") {
 			continue
@@ -382,8 +531,8 @@ func resolveTexIncludesRecursive(filename string, allFiles *[]string, visited ma
 		if strings.Contains(include, "extensions") {
 			continue
 		}
-		includePath := resolveIncludePath(include, baseDir)
-		if err := resolveTexIncludesRecursive(includePath, allFiles, visited); err != nil {
+		includePath := resolveIncludePath(include, rootDir)
+		if err := resolveTexIncludesRecursive(includePath, rootDir, allFiles, visited); err != nil {
 			return err
 		}
 	}
